@@ -10,6 +10,8 @@ from napari.utils.colormaps import DirectLabelColormap
 import napari
 import numpy as np
 import pandas as pd
+import tifffile
+import xml.etree.ElementTree as ET
 from liffile import LifFile
 from magicgui import magicgui
 from magicgui.widgets import Container, TextEdit
@@ -20,25 +22,9 @@ from scipy.ndimage import gaussian_filter
 from skimage import exposure
 from scipy.ndimage import binary_fill_holes
 from skimage.draw import line as sk_line
-from skimage.filters import (
-    median,
-    sato,
-    threshold_li,
-    threshold_minimum,
-    threshold_otsu,
-    threshold_triangle,
-)
+from skimage.filters import median, sato, threshold_li, threshold_minimum, threshold_otsu, threshold_triangle
 from skimage.measure import label
-from skimage.morphology import (
-    binary_closing,
-    binary_dilation,
-    binary_erosion,
-    binary_opening,
-    disk,
-    remove_small_holes,
-    remove_small_objects,
-    skeletonize,
-)
+from skimage.morphology import binary_closing, binary_dilation, binary_erosion, binary_opening, disk, remove_small_holes, remove_small_objects, skeletonize
 
 warnings.filterwarnings("ignore")
 
@@ -63,9 +49,123 @@ def _running_in_notebook() -> bool:
         return False
 
 
-# -------------------------
-# Processing + segmentation
-# -------------------------
+# ----------------------------------------------------------------------------------------------
+# TIFF helpers
+# ----------------------------------------------------------------------------------------------
+TIF_SUFFIXES = (".tif", ".tiff")
+SOURCE_LIF = "LIF file"
+SOURCE_TIF = "TIFF file"
+SOURCE_TIF_FOLDER = "Folder of TIFFs"
+
+_UNIT_TO_UM = {
+    "um": 1.0, "µm": 1.0, "μm": 1.0, "micron": 1.0, "microns": 1.0, "micrometer": 1.0,
+    "\\u00b5m": 1.0, "nm": 1e-3, "nanometer": 1e-3, "mm": 1e3, "millimeter": 1e3,
+    "cm": 1e4, "centimeter": 1e4, "m": 1e6, "meter": 1e6,
+}
+
+
+def _unit_scale_to_um(unit) -> Optional[float]:
+    if unit is None:
+        return 1.0  # OME default unit is µm; ImageJ without a unit is handled by the caller
+    return _UNIT_TO_UM.get(str(unit).strip().lower())
+
+
+def resolve_tif_axes(shape: Tuple[int, ...], axes: str, override: str = "") -> Tuple[str, List[int]]:
+    """
+    Work out how a TIFF's axes map onto T, C, Z, Y, X.
+
+    Returns (axes, keep) where `keep` are the indices of axes that are T/C/Z/Y/X. Any other axis
+    must be size 1 (it is squeezed away). If `override` is given (e.g. "TZCYX") it replaces the
+    axes string read from the file.
+    """
+    override = (override or "").strip().upper()
+    axes = override or (axes or "").upper()
+    if len(axes) != len(shape):
+        raise ValueError(
+            f"Axes '{axes}' do not match TIFF shape {tuple(shape)}"
+            + (" (check the 'TIFF axes' override)." if override else ". Set the 'TIFF axes' override, e.g. TZCYX.")
+        )
+    if not override and "S" in axes and "C" not in axes:
+        axes = axes.replace("S", "C")  # treat RGB samples as channels
+
+    keep: List[int] = []
+    for i, (a, n) in enumerate(zip(axes, shape)):
+        if a in "TCZYX":
+            keep.append(i)
+        elif n != 1:
+            raise ValueError(
+                f"Cannot interpret TIFF axis '{a}' (size {n}) in axes '{axes}', shape {tuple(shape)}. "
+                "Set the 'TIFF axes' override (e.g. TZCYX)."
+            )
+    kept = "".join(axes[i] for i in keep)
+    if len(set(kept)) != len(kept):
+        raise ValueError(f"Duplicate axes in '{axes}'.")
+    if "Y" not in kept or "X" not in kept:
+        raise ValueError(f"TIFF axes '{axes}' must include Y and X.")
+    return axes, keep
+
+
+def tif_tczyx_sizes(shape: Tuple[int, ...], axes: str, override: str = "") -> Dict[str, int]:
+    """Sizes of T, C, Z, Y, X (missing axes = 1) without reading pixel data."""
+    axes, keep = resolve_tif_axes(shape, axes, override)
+    sizes = {axes[i]: int(shape[i]) for i in keep}
+    return {a: sizes.get(a, 1) for a in "TCZYX"}
+
+
+def tif_to_tczyx(data: np.ndarray, axes: str, override: str = "") -> np.ndarray:
+    """Reorder a TIFF array to (T, C, Z, Y, X), adding singleton axes where missing."""
+    axes, keep = resolve_tif_axes(data.shape, axes, override)
+    dropped = tuple(i for i in range(data.ndim) if i not in keep)
+    if dropped:
+        data = np.squeeze(data, axis=dropped)
+    ax = "".join(axes[i] for i in keep)
+    for a in "TCZYX":
+        if a not in ax:
+            data = data[np.newaxis, ...]
+            ax = a + ax
+    return np.transpose(data, [ax.index(a) for a in "TCZYX"])
+
+
+def tif_pixel_sizes_um(tf: "tifffile.TiffFile") -> Tuple[Optional[float], Optional[float]]:
+    """Best-effort (x_um, z_um) from OME or ImageJ TIFF metadata. None where not found."""
+    x_um: Optional[float] = None
+    z_um: Optional[float] = None
+
+    # OME-TIFF
+    if getattr(tf, "is_ome", False) and tf.ome_metadata:
+        try:
+            root = ET.fromstring(tf.ome_metadata)
+            pixels = next((el for el in root.iter() if el.tag.endswith("Pixels")), None)
+            if pixels is not None:
+                if pixels.get("PhysicalSizeX"):
+                    s = _unit_scale_to_um(pixels.get("PhysicalSizeXUnit"))
+                    if s is not None:
+                        x_um = float(pixels.get("PhysicalSizeX")) * s
+                if pixels.get("PhysicalSizeZ"):
+                    s = _unit_scale_to_um(pixels.get("PhysicalSizeZUnit"))
+                    if s is not None:
+                        z_um = float(pixels.get("PhysicalSizeZ")) * s
+        except Exception:
+            pass
+
+    # ImageJ hyperstack (resolution tag = pixels per unit, 'spacing' = z step)
+    ij = getattr(tf, "imagej_metadata", None)
+    if ij:
+        unit = ij.get("unit")
+        scale = _unit_scale_to_um(unit) if unit else None
+        if scale is not None:
+            if x_um is None:
+                try:
+                    num, den = tf.pages[0].tags["XResolution"].value
+                    if num:
+                        x_um = (float(den) / float(num)) * scale
+                except Exception:
+                    pass
+            if z_um is None and ij.get("spacing"):
+                z_um = float(ij["spacing"]) * scale
+
+    return x_um, z_um
+
 
 @dataclass(frozen=True)
 class RidgeParams:
@@ -722,8 +822,11 @@ class PlacentaPerfusionApp:
 
         self.processor = PlacentaPerfusionProcessor(params=RidgeParams(ratio_cutoff=0.9))
 
+        # Path of the loaded source (.lif file, .tif file or folder of .tifs)
         self._selected_lif_path: Optional[Path] = None
-        self._image_choice_map: Dict[str, int] = {}
+        self._tif_axes_override: str = ""
+        # label -> entry dict: {"kind": "lif"|"tif", "path": Path, "index": int, "name": str}
+        self._image_choice_map: Dict[str, dict] = {}
         self._image_meta_map: Dict[str, Dict[str, int]] = {}
 
         self._results: List[dict] = []
@@ -740,17 +843,27 @@ class PlacentaPerfusionApp:
 
         self.list_images = magicgui(
             self._list_images,
-            lif_path={"label": "Select .lif", "mode": "r", "filter": "*.lif"},
+            source_type={"label": "Source", "choices": [SOURCE_LIF, SOURCE_TIF, SOURCE_TIF_FOLDER], "widget_type": "ComboBox"},
+            lif_path={"label": "Select file/folder", "mode": "r", "filter": "*.lif"},
+            tif_axes={"label": "TIFF axes (blank = auto)", "tooltip": "Optional axis order for TIFFs, e.g. TZCYX. Leave blank to read it from the file metadata."},
             call_button="Load images",
         )
+        self.list_images.source_type.changed.connect(self._update_source_picker)
         self.segment_and_view = magicgui(
             self._segment_and_view,
             image_choice={"label": "Image", "choices": ["(load images)"], "widget_type": "ComboBox"},
             dextran_channel={"label": "Dextran channel", "choices": ["0"], "widget_type": "ComboBox"},
             frame_interval_s={"label": "Time separation (s)", "min": 1, "max": 1000000, "step": 1, "value": 180, "widget_type": "SpinBox"},
+            xy_um_override={"label": "XY pixel size µm (0 = metadata)", "min": 0.0, "max": 1000.0, "step": 0.001, "widget_type": "FloatSpinBox"},
+            z_um_override={"label": "Z step µm (0 = metadata)", "min": 0.0, "max": 1000.0, "step": 0.001, "widget_type": "FloatSpinBox"},
             clear_layers={"label": "Clear viewer first"},
             call_button="Segment + View",
         )
+        for w in (self.segment_and_view.xy_um_override, self.segment_and_view.z_um_override):
+            try:
+                w.native.setDecimals(4)
+            except Exception:
+                pass
         self.override_z_range = magicgui(
             self._rerun_with_z_range,
             min_z={"label": "Min z", "min": 0, "max": 0, "value": 0},
@@ -1019,6 +1132,7 @@ class PlacentaPerfusionApp:
             frame_interval_s=int(data.get("frame_interval_s", 180)),
             override_range=(min_z, max_z),
         )
+        result = {"source_type": data.get("source_type", "lif"), **result}
 
         if "maternal" in self.viewer.layers:
             self.viewer.layers.remove(self.viewer.layers["maternal"])
@@ -1073,8 +1187,24 @@ class PlacentaPerfusionApp:
             return img
         raise ValueError(f"unsupported image shape: {img.shape}")
 
+    def _apply_pixel_size_overrides(
+        self, x_um: Optional[float], z_um: Optional[float], xy_um_override: float, z_um_override: float
+    ) -> Tuple[float, float]:
+        if xy_um_override and xy_um_override > 0:
+            x_um = float(xy_um_override)
+        if z_um_override and z_um_override > 0:
+            z_um = float(z_um_override)
+        missing = [n for n, v in (("XY pixel size", x_um), ("Z step", z_um)) if v is None]
+        if missing:
+            raise ValueError(
+                f"{' and '.join(missing)} not found in image metadata; "
+                "enter it in the 'XY pixel size µm' / 'Z step µm' boxes."
+            )
+        return float(x_um), float(z_um)
+
     def _segment_single_image_from_lif(
-        self, lif, lif_path: Path, image_index: int, dextran_channel: int, frame_interval_s: int
+        self, lif, lif_path: Path, image_index: int, dextran_channel: int, frame_interval_s: int,
+        xy_um_override: float = 0.0, z_um_override: float = 0.0,
     ):
         if image_index < 0 or image_index >= len(lif.images):
             raise ValueError("image index out of range")
@@ -1082,14 +1212,70 @@ class PlacentaPerfusionApp:
         xa = lif_img.asxarray()
         x_um = self.processor.step("X", xa) * 1e6 if self.processor.step("X", xa) is not None else None
         z_um = self.processor.step("Z", xa) * 1e6 if self.processor.step("Z", xa) is not None else None
+        x_um, z_um = self._apply_pixel_size_overrides(x_um, z_um, xy_um_override, z_um_override)
         image_name_full = "".join(getattr(lif_img, "path", ())) or f"Image {image_index}"
 
         img = lif_img.asarray()
+        return self._segment_from_array(
+            img,
+            x_um=x_um,
+            z_um=z_um,
+            source_name=lif.name,
+            source_path=str(lif_path),
+            source_type="lif",
+            image_index=image_index,
+            image_name_full=image_name_full,
+            dextran_channel=dextran_channel,
+            frame_interval_s=frame_interval_s,
+        )
+
+    def _segment_single_image_from_tif(
+        self, tif_path: Path, image_index: int, dextran_channel: int, frame_interval_s: int,
+        xy_um_override: float = 0.0, z_um_override: float = 0.0,
+    ):
+        with tifffile.TiffFile(tif_path) as tf:
+            series = tf.series[0]
+            img = series.asarray()
+            axes = series.axes
+            x_um, z_um = tif_pixel_sizes_um(tf)
+        img = tif_to_tczyx(img, axes, self._tif_axes_override)
+        self._append_log(f"[INFO] {tif_path.name}: axes '{self._tif_axes_override or axes}' -> TCZYX {img.shape}")
+        x_um, z_um = self._apply_pixel_size_overrides(x_um, z_um, xy_um_override, z_um_override)
+        return self._segment_from_array(
+            img,
+            x_um=x_um,
+            z_um=z_um,
+            source_name=tif_path.name,
+            source_path=str(tif_path),
+            source_type="tif",
+            image_index=image_index,
+            image_name_full=tif_path.stem,
+            dextran_channel=dextran_channel,
+            frame_interval_s=frame_interval_s,
+        )
+
+    def _segment_from_array(
+        self,
+        img: np.ndarray,
+        *,
+        x_um: float,
+        z_um: float,
+        source_name: str,
+        source_path: str,
+        source_type: str,
+        image_index: int,
+        image_name_full: str,
+        dextran_channel: int,
+        frame_interval_s: int,
+    ):
+        """Segment + quantify a (T, C, Z, Y, X) array. Shared by .lif and .tif inputs."""
         flag = "None"
         if img.ndim == 5:
             number_timepoints, c_dim, _, _, _ = img.shape
             if dextran_channel < 0 or dextran_channel >= c_dim:
                 raise ValueError(f"dextran_channel out of range (0..{c_dim - 1})")
+            if number_timepoints < 2:
+                raise ValueError(f"Need at least 2 timepoints, image has {number_timepoints} (shape TCZYX={img.shape})")
             t0_index = 0
             t1_2_index = int(np.ceil(number_timepoints / 2)) if number_timepoints > 3 else None
             tfinal_index = number_timepoints - 1
@@ -1131,19 +1317,21 @@ class PlacentaPerfusionApp:
             "frame_interval_s": int(frame_interval_s),
             "x_um": x_um,
             "z_um": z_um,
-            "lif_name": lif.name,
-            "lif_path": str(lif_path),
+            "lif_name": source_name,
+            "lif_path": source_path,
+            "source_type": source_type,
             "image_index": image_index,
             "image_name_full": image_name_full,
             "flag": flag,
         }
         if not kept_zs:
             result = {
-                "lif_name": lif.name,
-                "lif_path": str(lif_path),
+                "source_type": source_type,
+                "lif_name": source_name,
+                "lif_path": source_path,
                 "image_index": image_index,
                 "image_name": image_name_full,
-                "image_shape": getattr(lif_img, "shape", None),
+                "image_shape": tuple(img.shape),
                 "error": "no_kept_slices",
                 "hump_zs": [],
                 "flag": flag,
@@ -1159,47 +1347,101 @@ class PlacentaPerfusionApp:
             number_timepoints=number_timepoints,
             x_um=x_um,
             z_um=z_um,
-            lif_name=lif.name,
-            lif_path=str(lif_path),
+            lif_name=source_name,
+            lif_path=source_path,
             image_index=image_index,
             image_name_full=image_name_full,
             found_zs=found_zs,
             flag=flag,
             frame_interval_s=int(frame_interval_s),
         )
+        result = {"source_type": source_type, **result}
         return dextran_t0, maternal_region, fetal_region, result
 
     def _segment_single_image(
-        self, lif_path: Path, image_index: int, dextran_channel: int, frame_interval_s: int
+        self, entry: dict, dextran_channel: int, frame_interval_s: int,
+        xy_um_override: float = 0.0, z_um_override: float = 0.0,
     ):
-        with LifFile(lif_path) as lif:
-            return self._segment_single_image_from_lif(
-                lif, lif_path, image_index, dextran_channel, frame_interval_s
-            )
+        """Segment one entry from the image dropdown (a .lif series or a .tif file)."""
+        path = Path(entry["path"])
+        if entry["kind"] == "lif":
+            with LifFile(path) as lif:
+                return self._segment_single_image_from_lif(
+                    lif, path, int(entry["index"]), dextran_channel, frame_interval_s,
+                    xy_um_override, z_um_override,
+                )
+        return self._segment_single_image_from_tif(
+            path, int(entry["index"]), dextran_channel, frame_interval_s,
+            xy_um_override, z_um_override,
+        )
 
-    def _list_images(self, lif_path: Path = Path()):
-        if not lif_path or not lif_path.exists():
-            self.images_output.value = "[WARN] Please select a .lif file."
+    def _update_source_picker(self, *_):
+        """Switch the file picker between .lif file, .tif file and folder modes."""
+        source_type = self.list_images.source_type.value
+        picker = self.list_images.lif_path
+        if source_type == SOURCE_TIF_FOLDER:
+            picker.mode = "d"
+        else:
+            picker.mode = "r"
+            picker.filter = "*.tif *.tiff" if source_type == SOURCE_TIF else "*.lif"
+
+    def _list_tif_entries(self, tif_paths: List[Path]):
+        choices, choice_map, meta_map = [], {}, {}
+        for i, p in enumerate(tif_paths):
+            label = f"{i}: {p.name}"
+            try:
+                with tifffile.TiffFile(p) as tf:
+                    s = tf.series[0]
+                    sizes = tif_tczyx_sizes(s.shape, s.axes, self._tif_axes_override)
+                self._append_log(
+                    f"[INFO] {p.name}: axes '{self._tif_axes_override or s.axes}' shape {tuple(s.shape)} "
+                    f"-> T={sizes['T']} C={sizes['C']} Z={sizes['Z']}"
+                )
+            except Exception as e:
+                self._append_log(f"[WARN] {p.name}: {type(e).__name__}: {e}")
+                sizes = {"T": 1, "C": 1}
+            choices.append(label)
+            choice_map[label] = {"kind": "tif", "path": p, "index": i, "name": p.stem}
+            meta_map[label] = {"index": i, "channels": sizes["C"], "times": sizes["T"]}
+        return choices, choice_map, meta_map
+
+    def _list_images(self, source_type: str = SOURCE_LIF, lif_path: Path = Path(), tif_axes: str = ""):
+        self._tif_axes_override = (tif_axes or "").strip().upper()
+        if source_type == SOURCE_TIF_FOLDER:
+            if not lif_path or not lif_path.is_dir():
+                self.images_output.value = "[WARN] Please select a folder containing .tif files."
+                return
+        elif not lif_path or not lif_path.is_file():
+            kind = ".tif" if source_type == SOURCE_TIF else ".lif"
+            self.images_output.value = f"[WARN] Please select a {kind} file."
             return
 
         self._selected_lif_path = lif_path
 
         choices = []
-        choice_map: Dict[str, int] = {}
+        choice_map: Dict[str, dict] = {}
         meta_map: Dict[str, Dict[str, int]] = {}
         try:
-            with LifFile(lif_path) as lif:
-                for i, img in enumerate(lif.images):
-                    name = "".join(getattr(img, "path", ())) or f"Image {i}"
-                    label = f"{i}: {name}"
-                    shape = getattr(img, "shape", None)
-                    t_count, c_count = self._infer_tc(shape)
-                    choices.append(label)
-                    choice_map[label] = i
-                    meta_map[label] = {"index": i, "channels": c_count, "times": t_count}
+            if source_type == SOURCE_LIF:
+                with LifFile(lif_path) as lif:
+                    for i, img in enumerate(lif.images):
+                        name = "".join(getattr(img, "path", ())) or f"Image {i}"
+                        label = f"{i}: {name}"
+                        shape = getattr(img, "shape", None)
+                        t_count, c_count = self._infer_tc(shape)
+                        choices.append(label)
+                        choice_map[label] = {"kind": "lif", "path": lif_path, "index": i, "name": name}
+                        meta_map[label] = {"index": i, "channels": c_count, "times": t_count}
+            elif source_type == SOURCE_TIF:
+                choices, choice_map, meta_map = self._list_tif_entries([lif_path])
+            else:
+                tif_paths = sorted(
+                    p for p in lif_path.iterdir() if p.is_file() and p.suffix.lower() in TIF_SUFFIXES
+                )
+                choices, choice_map, meta_map = self._list_tif_entries(tif_paths)
         except Exception as e:
             self.images_output.value = (
-                self.images_output.value + f"\n[ERROR] Failed to read .lif: {type(e).__name__}: {e}"
+                self.images_output.value + f"\n[ERROR] Failed to read {lif_path.name}: {type(e).__name__}: {e}"
             )
             return
 
@@ -1229,6 +1471,8 @@ class PlacentaPerfusionApp:
         image_choice: str = "(load images)",
         dextran_channel: str = "0",
         frame_interval_s: int = 180,
+        xy_um_override: float = 0.0,
+        z_um_override: float = 0.0,
         clear_layers: bool = True,
     ):
         try:
@@ -1242,9 +1486,9 @@ class PlacentaPerfusionApp:
         if self._selected_lif_path is None or not self._selected_lif_path.exists():
             self.images_output.value = (
                 self.images_output.value.rstrip()
-                + "\n[WARN] Select a .lif file and click 'Load images' first."
+                + "\n[WARN] Select a .lif/.tif file or folder and click 'Load images' first."
                 if self.images_output.value
-                else "[WARN] Select a .lif file and click 'Load images' first."
+                else "[WARN] Select a .lif/.tif file or folder and click 'Load images' first."
             )
             return None
 
@@ -1257,8 +1501,8 @@ class PlacentaPerfusionApp:
             )
             return None
 
-        image_index = self._image_choice_map.get(image_choice)
-        if image_index is None:
+        entry = self._image_choice_map.get(image_choice)
+        if entry is None:
             self.images_output.value = (
                 self.images_output.value.rstrip()
                 + "\n[WARN] Please select an image from the dropdown."
@@ -1278,19 +1522,21 @@ class PlacentaPerfusionApp:
             show_warning("Select a valid dextran channel.")
             return None
 
+        image_index = entry["index"]
         self.images_output.value = (
             self.images_output.value.rstrip()
-            + f"\n[INFO] Segmenting image_index={image_index} with dextran_channel={dextran_channel_index}...\n"
+            + f"\n[INFO] Segmenting image_index={image_index} ({entry['name']}) with dextran_channel={dextran_channel_index}...\n"
             if self.images_output.value
-            else f"[INFO] Segmenting image_index={image_index} with dextran_channel={dextran_channel_index}...\n"
+            else f"[INFO] Segmenting image_index={image_index} ({entry['name']}) with dextran_channel={dextran_channel_index}...\n"
         )
 
         try:
             dextran_t0, maternal_region, fetal_region, result = self._segment_single_image(
-                self._selected_lif_path,
-                image_index,
+                entry,
                 dextran_channel_index,
                 frame_interval_s,
+                float(xy_um_override or 0.0),
+                float(z_um_override or 0.0),
             )
         except Exception as e:
             self.images_output.value = self.images_output.value.rstrip() + f"\nSegmentation failed: {type(e).__name__}: {e}"
@@ -1326,13 +1572,19 @@ class PlacentaPerfusionApp:
         display(self._results_df)
         return result
 
+    def _default_save_dir(self) -> str:
+        p = self._selected_lif_path
+        if p is None:
+            return str(Path.cwd())
+        return str(p if p.is_dir() else p.parent)
+
     def _segment_all_images(self):
         if self._selected_lif_path is None or not self._selected_lif_path.exists():
             self.images_output.value = (
                 self.images_output.value.rstrip()
-                + "\n[WARN] Select a .lif file and click 'Load images' first."
+                + "\n[WARN] Select a .lif/.tif file or folder and click 'Load images' first."
                 if self.images_output.value
-                else "[WARN] Select a .lif file and click 'Load images' first."
+                else "[WARN] Select a .lif/.tif file or folder and click 'Load images' first."
             )
             return None
 
@@ -1362,10 +1614,10 @@ class PlacentaPerfusionApp:
         except Exception:
             frame_interval_s = 180
             self._append_log("[WARN] Invalid time separation; using default 180s.")
+        xy_um_override = float(self.segment_and_view.xy_um_override.value or 0.0)
+        z_um_override = float(self.segment_and_view.z_um_override.value or 0.0)
 
-        default_dir = (
-            str(self._selected_lif_path.parent) if self._selected_lif_path else str(Path.cwd())
-        )
+        default_dir = self._default_save_dir()
         filename, _ = QFileDialog.getSaveFileName(
             None,
             "Save results CSV",
@@ -1379,27 +1631,31 @@ class PlacentaPerfusionApp:
         if not filename.lower().endswith(".csv"):
             filename = f"{filename}.csv"
 
-        image_indices = sorted(set(self._image_choice_map.values()))
-        self._append_log(f"[INFO] Running all images (n={len(image_indices)}) to CSV: {filename}")
+        entries = sorted(self._image_choice_map.values(), key=lambda e: int(e["index"]))
+        self._append_log(f"[INFO] Running all images (n={len(entries)}) to CSV: {filename}")
         batch_results: List[dict] = []
 
-        for image_index in image_indices:
-            image_name = f"Image {image_index}"
+        for entry in entries:
+            image_index = int(entry["index"])
+            entry_path = Path(entry["path"])
+            self._append_log(f"[INFO] image_index={image_index}: {entry['name']}")
             try:
                 _, _, _, result = self._segment_single_image(
-                    self._selected_lif_path,
-                    image_index,
+                    entry,
                     dextran_channel_index,
                     frame_interval_s,
+                    xy_um_override,
+                    z_um_override,
                 )
             except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
                 self._append_log(f"[ERROR] image_index={image_index} failed: {msg}")
                 result = {
-                    "lif_name": self._selected_lif_path.name,
-                    "lif_path": str(self._selected_lif_path),
+                    "source_type": entry["kind"],
+                    "lif_name": entry_path.name,
+                    "lif_path": str(entry_path),
                     "image_index": image_index,
-                    "image_name": image_name,
+                    "image_name": entry.get("name", f"Image {image_index}"),
                     "error": msg,
                 }
             batch_results.append(result)
@@ -1421,9 +1677,7 @@ class PlacentaPerfusionApp:
             show_warning("No results to save yet.")
             return None
 
-        default_dir = (
-            str(self._selected_lif_path.parent) if self._selected_lif_path else str(Path.cwd())
-        )
+        default_dir = self._default_save_dir()
         filename, _ = QFileDialog.getSaveFileName(
             None,
             "Save results CSV",
